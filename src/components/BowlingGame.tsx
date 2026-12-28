@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   cumulativeScores,
   frameMarks,
@@ -15,17 +15,26 @@ export interface BallStyle {
   color: string;
   pattern: Pattern;
 }
-type Pattern = "solid" | "swirl" | "stripes" | "speckle" | "two-tone";
+type Pattern =
+  | "solid"
+  | "swirl"
+  | "stripes"
+  | "speckle"
+  | "two-tone"
+  | "snowflake"
+  | "candy-cane";
 
 const COLORS: { name: string; value: string }[] = [
   { name: "Crimson", value: "#c1121f" },
+  { name: "Cranberry", value: "#9f1239" },
+  { name: "Pine", value: "#14532d" },
+  { name: "Green", value: "#16a34a" },
+  { name: "Gold", value: "#d97706" },
   { name: "Royal", value: "#1d4ed8" },
   { name: "Purple", value: "#7c3aed" },
   { name: "Teal", value: "#0d9488" },
-  { name: "Green", value: "#16a34a" },
   { name: "Orange", value: "#ea580c" },
   { name: "Pink", value: "#ec4899" },
-  { name: "Gold", value: "#d97706" },
   { name: "Black", value: "#1f2937" },
   { name: "White", value: "#e5e7eb" },
 ];
@@ -35,6 +44,8 @@ const PATTERNS: { name: string; value: Pattern }[] = [
   { name: "Stripes", value: "stripes" },
   { name: "Speckle", value: "speckle" },
   { name: "Two-Tone", value: "two-tone" },
+  { name: "Snowflake", value: "snowflake" },
+  { name: "Candy Cane", value: "candy-cane" },
 ];
 
 // ---- Lane geometry (feet) ------------------------------------------------
@@ -43,6 +54,11 @@ const LANE_HALF = 1.73; // lane is 41.5" wide
 const HEAD_PIN_Y = 60;
 const BALL_R = 0.354;
 const PIN_R = 0.2;
+const AIM_Y = -6; // ball waits on the approach, behind the foul line (y=0)
+const MAX_AIM_X = 1.35;
+const MAX_ANGLE = 0.035; // radians, ~2 degrees
+const MAX_TWIRLS = 4; // 4 quick twirls = maximum curve
+const HOOK_ACCEL = 1.9; // ft/s^2 at full spin, backend profile below
 
 // Standard pin spots: head pin at (0, 60), 12" spacing.
 const PIN_HOME: { x: number; y: number }[] = (() => {
@@ -65,8 +81,8 @@ interface Pin {
   standing: boolean;
   vx: number;
   vy: number;
-  fallAngle: number; // direction it topples, radians (screen-ish)
-  fallAmount: number; // 0 upright -> 1 fully down
+  fallAngle: number;
+  fallAmount: number;
   spinRate: number;
 }
 
@@ -75,18 +91,33 @@ interface Ball {
   y: number;
   vx: number;
   vy: number;
-  spin: number; // + curves right, - curves left
+  spin: number; // -1..1, + curves right, - curves left
   gutter: boolean;
   rot: number;
+  hookRot: number;
 }
 
 type Phase = "aim" | "rolling" | "message" | "over";
+type AimMode = "position" | "angle";
 
 interface UiState {
   rolls: number[][];
   current: number;
   message: string | null;
   over: boolean;
+  mode: AimMode;
+}
+
+interface Gesture {
+  points: { x: number; y: number; t: number }[];
+  startX: number;
+  startY: number;
+  startT: number;
+  startAimX: number;
+  startAngle: number;
+  onBall: boolean;
+  adjustLocked: boolean;
+  maxDisp: number;
 }
 
 function freshPins(): Pin[] {
@@ -110,18 +141,40 @@ const smoothstep = (a: number, b: number, x: number) => {
   return t * t * (3 - 2 * t);
 };
 
+// Projection: foul line sits high enough to leave a real approach below it,
+// so the finger has room to move before letting go.
+function geom(w: number, h: number) {
+  const cx = w / 2;
+  const foulY = h * 0.66;
+  const headY = h * 0.145;
+  const laneHalfPx = Math.min(w * 0.37, h * 0.27);
+  const pxPerFt = laneHalfPx / LANE_HALF;
+  const C = 40;
+  const scale = (yFt: number) => C / (yFt + C);
+  const projY = (yFt: number) => {
+    const t = yFt / (yFt + C) / (HEAD_PIN_Y / (HEAD_PIN_Y + C));
+    return foulY - t * (foulY - headY);
+  };
+  const projX = (xFt: number, yFt: number) =>
+    cx + xFt * pxPerFt * scale(yFt);
+  return { cx, foulY, headY, laneHalfPx, pxPerFt, scale, projX, projY };
+}
+
+const LIGHT_COLORS = ["#ef4444", "#fbbf24", "#22c55e", "#38bdf8", "#f8fafc"];
+
 export default function BowlingGame() {
   const [screen, setScreen] = useState<"setup" | "game">("setup");
   const [playerCount, setPlayerCount] = useState<1 | 2>(1);
   const [balls, setBalls] = useState<[BallStyle, BallStyle]>([
-    { color: "#c1121f", pattern: "swirl" },
-    { color: "#1d4ed8", pattern: "stripes" },
+    { color: "#c1121f", pattern: "snowflake" },
+    { color: "#14532d", pattern: "candy-cane" },
   ]);
   const [ui, setUi] = useState<UiState>({
     rolls: [[], []],
     current: 0,
     message: null,
     over: false,
+    mode: "position",
   });
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -134,15 +187,17 @@ export default function BowlingGame() {
     rolls: [[], []] as number[][],
     current: 0,
     phase: "aim" as Phase,
+    mode: "position" as AimMode,
     pins: freshPins(),
     ball: null as Ball | null,
     aimX: 0,
+    aimAngle: 0,
     standingBefore: 10,
     rollTime: 0,
     settleTime: 0,
     pendingFreshRack: true,
-    touch: null as { points: { x: number; y: number; t: number }[] } | null,
-    spinPreview: 0,
+    touch: null as Gesture | null,
+    spinPreview: 0, // -1..1, fraction of max curve
   });
 
   function syncUi(message: string | null) {
@@ -151,7 +206,17 @@ export default function BowlingGame() {
       current: g.current.current,
       message,
       over: g.current.phase === "over",
+      mode: g.current.mode,
     });
+  }
+
+  function resetAim() {
+    const s = g.current;
+    s.aimX = 0;
+    s.aimAngle = 0;
+    s.mode = "position";
+    s.touch = null;
+    s.spinPreview = 0;
   }
 
   function startGame() {
@@ -163,9 +228,7 @@ export default function BowlingGame() {
     s.phase = "aim";
     s.pins = freshPins();
     s.ball = null;
-    s.aimX = 0;
-    s.touch = null;
-    s.spinPreview = 0;
+    resetAim();
     setScreen("game");
     syncUi(null);
   }
@@ -182,14 +245,13 @@ export default function BowlingGame() {
     const framesAfter = framesCompleted(s.rolls[player]);
 
     const nt = nextThrow(s.rolls[player]);
-    const ballNum = nt ? nt.ball - 1 : 0; // ball just thrown within frame
+    void nt;
     let msg: string;
-    if (knocked === 10 && s.standingBefore === 10) msg = "STRIKE!";
+    if (knocked === 10 && s.standingBefore === 10) msg = "❄ STRIKE! ❄";
     else if (knocked === s.standingBefore && s.standingBefore < 10)
-      msg = "SPARE!";
+      msg = "❄ SPARE! ❄";
     else if (knocked === 0) msg = s.ball?.gutter ? "Gutter ball" : "Miss";
     else msg = `${knocked} pin${knocked === 1 ? "" : "s"}`;
-    void ballNum;
 
     const done0 = isGameComplete(s.rolls[0]);
     const done1 = s.playerCount === 1 || isGameComplete(s.rolls[1]);
@@ -221,8 +283,7 @@ export default function BowlingGame() {
         );
       }
       s.ball = null;
-      s.aimX = 0;
-      s.spinPreview = 0;
+      resetAim();
       s.phase = "aim";
       syncUi(null);
     }, 1500);
@@ -237,18 +298,26 @@ export default function BowlingGame() {
     s.rollTime += dt;
 
     if (!ball.gutter) {
-      // Spin hooks the ball, more as it gets down the lane and slows.
-      const hook = smoothstep(18, 48, ball.y);
-      ball.vx += ball.spin * 8.5 * hook * dt;
-      ball.spin *= Math.exp(-0.22 * dt);
-      ball.vx *= Math.exp(-0.12 * dt);
+      // Skid straight on the oil, hook through the backend, then settle
+      // into the roll. Spin is -1..1 (4 twirls = 1), so curve amount is
+      // directly proportional to how much the finger twirled.
+      const profile =
+        smoothstep(26, 44, ball.y) * (1 - smoothstep(50, 59, ball.y) * 0.9);
+      ball.vx += ball.spin * HOOK_ACCEL * profile * dt;
+      ball.vx *= Math.exp(-0.04 * dt);
     }
     ball.vy = Math.max(0, ball.vy - 0.55 * dt);
     ball.x += ball.vx * dt;
     ball.y += ball.vy * dt;
     ball.rot += (ball.vy * dt) / BALL_R;
+    ball.hookRot += ball.spin * dt * 3.5;
 
-    if (!ball.gutter && Math.abs(ball.x) > LANE_HALF + 0.04 && ball.y < 62) {
+    if (
+      !ball.gutter &&
+      ball.y > 0 &&
+      Math.abs(ball.x) > LANE_HALF + 0.04 &&
+      ball.y < 62
+    ) {
       ball.gutter = true;
       ball.x = Math.sign(ball.x) * (LANE_HALF + 0.36);
       ball.vx = 0;
@@ -319,15 +388,17 @@ export default function BowlingGame() {
     }
   }
 
-  // ---- Input: swipe to throw, twirl to spin --------------------------------
+  // ---- Input: tap ball to switch mode, drag to adjust, twirl + swipe -------
 
   function turningOf(points: { x: number; y: number; t: number }[]) {
     // Total signed turning angle of the finger path. Clockwise on screen
-    // (y down) accumulates positive, and curves the ball right.
+    // (y down) accumulates positive, and curves the ball right. Per-segment
+    // contribution is capped so a direction reversal (dragging back and
+    // forth while adjusting) doesn't fake a twirl.
     const pts: { x: number; y: number }[] = [];
     for (const p of points) {
       const last = pts[pts.length - 1];
-      if (!last || Math.hypot(p.x - last.x, p.y - last.y) >= 6) pts.push(p);
+      if (!last || Math.hypot(p.x - last.x, p.y - last.y) >= 10) pts.push(p);
     }
     let total = 0;
     for (let i = 2; i < pts.length; i++) {
@@ -336,14 +407,14 @@ export default function BowlingGame() {
       let d = a2 - a1;
       while (d > Math.PI) d -= Math.PI * 2;
       while (d < -Math.PI) d += Math.PI * 2;
-      total += d;
+      total += clamp(d, -0.9, 0.9);
     }
     return total;
   }
 
+  // Twirl amount -> curve amount. 4 full twirls = maximum (1).
   function spinFromTurning(turning: number) {
-    const turns = turning / (Math.PI * 2);
-    return clamp(Math.sign(turns) * Math.sqrt(Math.abs(turns)) * 1.15, -1.6, 1.6);
+    return clamp(turning / (Math.PI * 2) / MAX_TWIRLS, -1, 1);
   }
 
   function onPointerDown(e: React.PointerEvent<HTMLCanvasElement>) {
@@ -353,35 +424,89 @@ export default function BowlingGame() {
     const rect = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
-    // Touch position sets where the ball starts on the lane.
-    const laneHalfPx = Math.min(rect.width * 0.44, rect.height * 0.3);
-    s.aimX = clamp(((x - rect.width / 2) / laneHalfPx) * LANE_HALF, -1.35, 1.35);
-    s.touch = { points: [{ x, y, t: performance.now() }] };
+    const gm = geom(rect.width, rect.height);
+    const bx = gm.projX(s.aimX, AIM_Y);
+    const by = gm.projY(AIM_Y);
+    const br = BALL_R * gm.pxPerFt * gm.scale(AIM_Y);
+    s.touch = {
+      points: [{ x, y, t: performance.now() }],
+      startX: x,
+      startY: y,
+      startT: performance.now(),
+      startAimX: s.aimX,
+      startAngle: s.aimAngle,
+      onBall: Math.hypot(x - bx, y - by) < Math.max(br * 1.7, 54),
+      adjustLocked: false,
+      maxDisp: 0,
+    };
     s.spinPreview = 0;
   }
 
   function onPointerMove(e: React.PointerEvent<HTMLCanvasElement>) {
     const s = g.current;
-    if (!s.touch || s.phase !== "aim") return;
+    const touch = s.touch;
+    if (!touch || s.phase !== "aim") return;
     const rect = e.currentTarget.getBoundingClientRect();
     const now = performance.now();
-    s.touch.points.push({
-      x: e.clientX - rect.left,
-      y: e.clientY - rect.top,
-      t: now,
-    });
-    const beforeFlick = s.touch.points.filter((p) => p.t < now - 90);
-    s.spinPreview = spinFromTurning(turningOf(beforeFlick));
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    touch.points.push({ x, y, t: now });
+    const dx = x - touch.startX;
+    const dy = y - touch.startY;
+    touch.maxDisp = Math.max(touch.maxDisp, Math.hypot(dx, dy));
+
+    const turning = turningOf(touch.points);
+    s.spinPreview = spinFromTurning(
+      turningOf(touch.points.filter((p) => p.t < now - 90))
+    );
+
+    if (!touch.adjustLocked) {
+      if (Math.abs(turning) > Math.PI * 1.1) {
+        // It's a twirl, not an adjustment — undo any drift it caused.
+        s.aimX = touch.startAimX;
+        s.aimAngle = touch.startAngle;
+        touch.adjustLocked = true;
+      } else if (dy < -70 && Math.abs(dy) > Math.abs(dx) * 1.6) {
+        // Upward throw motion — freeze the adjustment where it is.
+        touch.adjustLocked = true;
+      } else if (Math.abs(dx) > 6 && Math.abs(dx) >= Math.abs(dy) * 0.6) {
+        // Sideways drag adjusts the current mode, Wii Sports style.
+        const gm = geom(rect.width, rect.height);
+        if (s.mode === "position") {
+          const pxPerFtHere = gm.pxPerFt * gm.scale(AIM_Y);
+          s.aimX = clamp(
+            touch.startAimX + dx / pxPerFtHere,
+            -MAX_AIM_X,
+            MAX_AIM_X
+          );
+        } else {
+          s.aimAngle = clamp(
+            touch.startAngle + dx * 0.00025,
+            -MAX_ANGLE,
+            MAX_ANGLE
+          );
+        }
+      }
+    }
   }
 
   function onPointerUp(e: React.PointerEvent<HTMLCanvasElement>) {
     const s = g.current;
-    if (!s.touch || s.phase !== "aim") return;
+    const touch = s.touch;
+    if (!touch || s.phase !== "aim") return;
     const rect = e.currentTarget.getBoundingClientRect();
     const now = performance.now();
-    const points = s.touch.points;
+    const points = touch.points;
     points.push({ x: e.clientX - rect.left, y: e.clientY - rect.top, t: now });
     s.touch = null;
+
+    // Tap on the ball alternates Position / Angle mode.
+    if (touch.onBall && touch.maxDisp < 14 && now - touch.startT < 350) {
+      s.mode = s.mode === "position" ? "angle" : "position";
+      s.spinPreview = 0;
+      syncUi(null);
+      return;
+    }
 
     // Flick velocity from the last ~110ms of movement.
     const recent = points.filter((p) => p.t >= now - 110);
@@ -391,28 +516,29 @@ export default function BowlingGame() {
     const vxPx = (last.x - first.x) / dt;
     const vyPx = (last.y - first.y) / dt;
 
-    // Needs a real upward flick; anything else cancels the throw.
-    if (vyPx > -rect.height * 0.55) {
+    // Needs a real upward flick; anything else just ends the gesture
+    // (an adjustment drag keeps its new position/angle).
+    if (vyPx > -rect.height * 0.5) {
       s.spinPreview = 0;
       return;
     }
 
-    const turning = turningOf(points.filter((p) => p.t < now - 110));
-    const spin = spinFromTurning(turning);
+    const spin = spinFromTurning(
+      turningOf(points.filter((p) => p.t < now - 80))
+    );
     const speedNorm = Math.hypot(vxPx, vyPx) / rect.height; // heights/sec
-    const vy = clamp(11 + speedNorm * 9.5, 12, 30);
-    const angle = clamp(vxPx / Math.abs(vyPx), -0.5, 0.5);
-    const vx = angle * vy * 0.5;
+    const vy = clamp(13 + speedNorm * 8, 15, 28);
 
     s.standingBefore = s.pins.filter((p) => p.standing).length;
     s.ball = {
       x: s.aimX,
-      y: 0,
-      vx,
+      y: AIM_Y,
+      vx: Math.tan(s.aimAngle) * vy,
       vy,
       spin,
       gutter: false,
       rot: 0,
+      hookRot: 0,
     };
     s.rollTime = 0;
     s.settleTime = 0;
@@ -454,7 +580,7 @@ export default function BowlingGame() {
           stepPhysics(dt / sub);
         }
       }
-      draw(ctx, canvas);
+      draw(ctx, canvas, now);
       raf = requestAnimationFrame(frame);
     };
     raf = requestAnimationFrame(frame);
@@ -465,34 +591,45 @@ export default function BowlingGame() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [screen]);
 
-  function draw(ctx: CanvasRenderingContext2D, canvas: HTMLCanvasElement) {
+  function draw(
+    ctx: CanvasRenderingContext2D,
+    canvas: HTMLCanvasElement,
+    now: number
+  ) {
     const s = g.current;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const w = canvas.width / dpr;
     const h = canvas.height / dpr;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const { cx, foulY, headY, laneHalfPx, pxPerFt, scale, projX, projY } =
+      geom(w, h);
+    const tSec = now / 1000;
 
-    const cx = w / 2;
-    const foulY = h * 0.93;
-    const headY = h * 0.13;
-    const laneHalfPx = Math.min(w * 0.44, h * 0.3);
-    const pxPerFt = laneHalfPx / LANE_HALF;
-    const C = 26;
-    const scale = (yFt: number) => C / (yFt + C);
-    const projY = (yFt: number) => {
-      const t = yFt / (yFt + C) / (HEAD_PIN_Y / (HEAD_PIN_Y + C));
-      return foulY - t * (foulY - headY);
-    };
-    const projX = (xFt: number, yFt: number) =>
-      cx + xFt * pxPerFt * scale(yFt);
-
-    // Background / masking unit.
-    ctx.fillStyle = "#111827";
+    // Night-pine backdrop.
+    const bg = ctx.createLinearGradient(0, 0, 0, h);
+    bg.addColorStop(0, "#04150d");
+    bg.addColorStop(0.55, "#07271a");
+    bg.addColorStop(1, "#0a1f14");
+    ctx.fillStyle = bg;
     ctx.fillRect(0, 0, w, h);
-    ctx.fillStyle = "#030712";
-    ctx.fillRect(0, 0, w, headY - 26);
 
-    // Lane surface (approach through pin deck).
+    // Masking unit above the pins: garland swags, lights, greeting.
+    const maskH = Math.max(44, headY - 34);
+    ctx.fillStyle = "#052e1b";
+    ctx.fillRect(0, 0, w, maskH);
+    ctx.fillStyle = "#b8860b";
+    ctx.fillRect(0, maskH - 2, w, 2);
+    drawGarland(ctx, w, maskH, tSec);
+    ctx.fillStyle = "#fbbf24";
+    ctx.font = `800 ${Math.min(21, w * 0.052)}px system-ui, sans-serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("MERRY CHRISTMAS", cx, maskH * 0.42);
+
+    // Christmas trees flanking the pin deck.
+    drawTree(ctx, cx - laneHalfPx - 40, projY(58), 62, tSec);
+    drawTree(ctx, cx + laneHalfPx + 40, projY(58), 62, tSec + 2);
+
     const lanePoly = (halfFt: number, y0: number, y1: number) => {
       ctx.beginPath();
       ctx.moveTo(projX(-halfFt, y0), projY(y0));
@@ -501,37 +638,68 @@ export default function BowlingGame() {
       ctx.lineTo(projX(-halfFt, y1), projY(y1));
       ctx.closePath();
     };
-    // Gutters.
-    ctx.fillStyle = "#1f2937";
-    lanePoly(LANE_HALF + 0.72, -4, 64);
+
+    // Snow banks alongside the lane.
+    ctx.fillStyle = "rgba(226,240,248,0.92)";
+    for (const side of [-1, 1]) {
+      for (let i = 0; i < 7; i++) {
+        const yFt = -8 + i * 11;
+        const ex = projX(side * (LANE_HALF + 1.55), yFt);
+        const ey = projY(yFt);
+        const ew = 46 * scale(yFt) + 12;
+        ctx.beginPath();
+        ctx.ellipse(ex, ey, ew, ew * 0.3, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Approach: red carpet behind the foul line, room for the finger.
+    const carpet = ctx.createLinearGradient(0, foulY, 0, h);
+    carpet.addColorStop(0, "#991b1b");
+    carpet.addColorStop(1, "#5f0f0f");
+    ctx.fillStyle = carpet;
+    lanePoly(LANE_HALF + 0.72, -11, 0);
     ctx.fill();
-    // Wood.
+    // Approach dots.
+    ctx.fillStyle = "rgba(251,191,36,0.85)";
+    for (const dy of [-3, -6]) {
+      for (const dx of [-1.05, -0.35, 0.35, 1.05]) {
+        ctx.beginPath();
+        ctx.arc(projX(dx, dy), projY(dy), 3.2 * scale(dy), 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Gutters: deep green with gold trim.
+    ctx.fillStyle = "#14532d";
+    lanePoly(LANE_HALF + 0.72, 0, 64);
+    ctx.fill();
+
+    // Lane wood.
     const wood = ctx.createLinearGradient(0, headY, 0, foulY);
-    wood.addColorStop(0, "#b07a3f");
-    wood.addColorStop(0.5, "#d29a55");
-    wood.addColorStop(1, "#e3b06a");
+    wood.addColorStop(0, "#a86f36");
+    wood.addColorStop(0.5, "#cf9450");
+    wood.addColorStop(1, "#e6b26c");
     ctx.fillStyle = wood;
-    lanePoly(LANE_HALF, -4, 64);
+    lanePoly(LANE_HALF, 0, 64);
     ctx.fill();
-    // Boards.
-    ctx.strokeStyle = "rgba(120,72,20,0.35)";
-    ctx.lineWidth = 1;
+    // Boards, faintly tinted red/green for the season.
     for (let i = -5; i <= 5; i++) {
       const x = (i / 5) * LANE_HALF;
+      ctx.strokeStyle =
+        i % 2 === 0 ? "rgba(120,72,20,0.35)" : "rgba(20,83,45,0.28)";
+      ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.moveTo(projX(x, -4), projY(-4));
+      ctx.moveTo(projX(x, 0), projY(0));
       ctx.lineTo(projX(x, 64), projY(64));
       ctx.stroke();
     }
-    // Foul line.
-    ctx.strokeStyle = "rgba(0,0,0,0.55)";
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(projX(-LANE_HALF, 0), projY(0));
-    ctx.lineTo(projX(LANE_HALF, 0), projY(0));
-    ctx.stroke();
-    // Arrows.
-    ctx.fillStyle = "rgba(90,50,10,0.7)";
+    // Pin deck.
+    ctx.fillStyle = "rgba(127,29,29,0.35)";
+    lanePoly(LANE_HALF, 57.5, 64);
+    ctx.fill();
+    // Gold lane arrows.
+    ctx.fillStyle = "rgba(180,120,20,0.85)";
     for (const ax of [-1.3, -0.78, -0.26, 0.26, 0.78, 1.3]) {
       const y = 15 + Math.abs(ax) * 2.2;
       const px = projX(ax, y);
@@ -541,6 +709,65 @@ export default function BowlingGame() {
       ctx.moveTo(px, py - sz * 1.8);
       ctx.lineTo(px - sz * 0.5, py + sz);
       ctx.lineTo(px + sz * 0.5, py + sz);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Foul line — the throw begins here. Red bar, gold edges.
+    ctx.fillStyle = "#dc2626";
+    ctx.fillRect(projX(-LANE_HALF - 0.72, 0), foulY - 2.5, (LANE_HALF + 0.72) * 2 * pxPerFt, 5);
+    ctx.fillStyle = "#fbbf24";
+    ctx.fillRect(projX(-LANE_HALF - 0.72, 0), foulY - 3.5, (LANE_HALF + 0.72) * 2 * pxPerFt, 1.4);
+    ctx.fillRect(projX(-LANE_HALF - 0.72, 0), foulY + 2.1, (LANE_HALF + 0.72) * 2 * pxPerFt, 1.4);
+
+    // String lights down both sides of the lane.
+    let li = 0;
+    for (const side of [-1, 1]) {
+      for (let yFt = -9; yFt <= 62; yFt += 4.2) {
+        const lx = projX(side * (LANE_HALF + 0.95), yFt);
+        const ly = projY(yFt) - 4 * scale(yFt);
+        const r = 3.4 * scale(yFt) + 1.2;
+        const tw = 0.65 + 0.35 * Math.sin(tSec * 2.6 + li * 1.7);
+        ctx.globalAlpha = 0.28 * tw;
+        ctx.fillStyle = LIGHT_COLORS[li % LIGHT_COLORS.length];
+        ctx.beginPath();
+        ctx.arc(lx, ly, r * 2.6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = tw;
+        ctx.beginPath();
+        ctx.arc(lx, ly, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+        li++;
+      }
+    }
+
+    // Angle-mode aim line (Wii Sports style dotted guide).
+    if (s.phase === "aim" && s.mode === "angle") {
+      const tan = Math.tan(s.aimAngle);
+      for (let yFt = AIM_Y + 2; yFt <= 52; yFt += 3.4) {
+        const xFt = s.aimX + tan * (yFt - AIM_Y);
+        const px = projX(xFt, yFt);
+        const py = projY(yFt);
+        const r = 4.2 * scale(yFt) + 1.4;
+        ctx.fillStyle = "rgba(255,255,255,0.92)";
+        ctx.beginPath();
+        ctx.arc(px, py, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "rgba(220,38,38,0.9)";
+        ctx.beginPath();
+        ctx.arc(px, py, r * 0.45, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      // Arrowhead at the end of the guide.
+      const endY = 55;
+      const ex = projX(s.aimX + tan * (endY - AIM_Y), endY);
+      const ey = projY(endY);
+      ctx.fillStyle = "#fbbf24";
+      ctx.beginPath();
+      ctx.moveTo(ex, ey - 13);
+      ctx.lineTo(ex - 8, ey + 5);
+      ctx.lineTo(ex + 8, ey + 5);
       ctx.closePath();
       ctx.fill();
     }
@@ -555,17 +782,184 @@ export default function BowlingGame() {
     // Ball.
     const style = s.balls[s.current];
     if (s.phase === "aim") {
-      const bx = projX(s.aimX, 0);
-      const by = projY(0);
-      drawBall(ctx, bx, by, BALL_R * pxPerFt, style, 0);
-      if (Math.abs(s.spinPreview) > 0.08) {
-        drawSpinArrow(ctx, bx, by, BALL_R * pxPerFt + 16, s.spinPreview);
+      const bx = projX(s.aimX, AIM_Y);
+      const by = projY(AIM_Y);
+      const br = BALL_R * pxPerFt * scale(AIM_Y);
+
+      if (s.mode === "position") {
+        // Pulsing chevrons: drag left/right to move the ball.
+        const pulse = 4 + Math.sin(tSec * 4) * 3;
+        ctx.fillStyle = "#fbbf24";
+        for (const side of [-1, 1]) {
+          const chevX = bx + side * (br + 16 + pulse);
+          ctx.beginPath();
+          ctx.moveTo(chevX + side * 9, by);
+          ctx.lineTo(chevX - side * 5, by - 11);
+          ctx.lineTo(chevX - side * 5, by + 11);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+
+      drawBall(ctx, bx, by, br, style, 0, 0);
+
+      // Mode label above the ball.
+      const label = s.mode === "position" ? "◀ POSITION ▶" : "ANGLE";
+      ctx.font = "800 13px system-ui, sans-serif";
+      const tw = ctx.measureText(label).width + 22;
+      const lx = bx - tw / 2;
+      const ly = by - br - 34;
+      ctx.fillStyle = s.mode === "position" ? "#991b1b" : "#14532d";
+      ctx.strokeStyle = "#fbbf24";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.roundRect(lx, ly, tw, 24, 12);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = "#fff7e0";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(label, bx, ly + 12.5);
+
+      if (Math.abs(s.spinPreview) > 0.02) {
+        drawSpinMeter(ctx, bx, by, br + 17, s.spinPreview);
       }
     } else if (s.ball) {
       const b = s.ball;
       const r = BALL_R * pxPerFt * scale(b.y);
-      drawBall(ctx, projX(b.x, b.y), projY(b.y), r, style, b.rot);
+      drawBall(ctx, projX(b.x, b.y), projY(b.y), r, style, b.rot, b.hookRot);
     }
+
+    // Snowfall over the whole scene.
+    ctx.fillStyle = "#ffffff";
+    for (let i = 0; i < 80; i++) {
+      const seed = i * 137.5;
+      const fx = ((seed * 7.13) % (w + 20)) + Math.sin(tSec * 0.8 + i) * 11;
+      const speed = 26 + ((i * 53) % 40);
+      const fy = ((seed + tSec * speed) % (h + 12)) - 6;
+      ctx.globalAlpha = 0.22 + ((i * 29) % 40) / 100;
+      ctx.beginPath();
+      ctx.arc(fx, fy, 1 + ((i * 17) % 16) / 9, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawGarland(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    maskH: number,
+    tSec: number
+  ) {
+    const swags = Math.max(3, Math.round(w / 130));
+    const swagW = w / swags;
+    for (let i = 0; i < swags; i++) {
+      const x0 = i * swagW;
+      const sag = maskH * 0.34;
+      const y0 = 4;
+      ctx.strokeStyle = "#166534";
+      ctx.lineWidth = 5;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(x0, y0);
+      ctx.quadraticCurveTo(x0 + swagW / 2, y0 + sag * 2, x0 + swagW, y0);
+      ctx.stroke();
+      // Bulbs along the swag.
+      for (let k = 1; k <= 5; k++) {
+        const u = k / 6;
+        const bx = x0 + swagW * u;
+        const by = y0 + sag * 2 * 2 * u * (1 - u) + 3;
+        const tw = 0.65 + 0.35 * Math.sin(tSec * 3 + i * 2.1 + k * 1.3);
+        ctx.globalAlpha = 0.3 * tw;
+        ctx.fillStyle = LIGHT_COLORS[(i + k) % LIGHT_COLORS.length];
+        ctx.beginPath();
+        ctx.arc(bx, by, 8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = tw;
+        ctx.beginPath();
+        ctx.arc(bx, by, 3.4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+      // Holly berries at the joints.
+      ctx.fillStyle = "#dc2626";
+      for (const [ox, oy] of [[0, 0], [5, 4], [-5, 4]]) {
+        ctx.beginPath();
+        ctx.arc(x0 + ox, y0 + 3 + oy, 3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  function drawTree(
+    ctx: CanvasRenderingContext2D,
+    cx: number,
+    baseY: number,
+    size: number,
+    tSec: number
+  ) {
+    ctx.save();
+    ctx.translate(cx, baseY);
+    // Trunk + snow mound.
+    ctx.fillStyle = "#5b3a1e";
+    ctx.fillRect(-4, -8, 8, 10);
+    ctx.fillStyle = "rgba(226,240,248,0.95)";
+    ctx.beginPath();
+    ctx.ellipse(0, 3, size * 0.42, 7, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // Layered boughs.
+    const layers: [number, number, number][] = [
+      [size * 0.52, -size * 0.18, -size * 0.78],
+      [size * 0.42, -size * 0.55, -size * 1.14],
+      [size * 0.3, -size * 0.92, -size * 1.48],
+    ];
+    for (const [halfW, yBase, yTop] of layers) {
+      const grad = ctx.createLinearGradient(0, yTop, 0, yBase);
+      grad.addColorStop(0, "#1d7a44");
+      grad.addColorStop(1, "#0e4d29");
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(-halfW, yBase);
+      ctx.quadraticCurveTo(-halfW * 0.4, (yBase + yTop) / 2, 0, yTop);
+      ctx.quadraticCurveTo(halfW * 0.4, (yBase + yTop) / 2, halfW, yBase);
+      ctx.quadraticCurveTo(0, yBase + 7, -halfW, yBase);
+      ctx.closePath();
+      ctx.fill();
+      // Snow dusting.
+      ctx.fillStyle = "rgba(255,255,255,0.5)";
+      ctx.beginPath();
+      ctx.ellipse(0, yBase - 2, halfW * 0.72, 3.4, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // Ornaments.
+    const orns: [number, number][] = [
+      [-0.3, -0.42], [0.22, -0.5], [-0.12, -0.72], [0.3, -0.86],
+      [-0.26, -0.98], [0.1, -1.08], [-0.08, -1.28], [0.16, -0.3],
+    ];
+    orns.forEach(([ox, oy], i) => {
+      const tw = 0.7 + 0.3 * Math.sin(tSec * 2.4 + i * 1.9);
+      ctx.globalAlpha = tw;
+      ctx.fillStyle = LIGHT_COLORS[i % LIGHT_COLORS.length];
+      ctx.beginPath();
+      ctx.arc(ox * size, oy * size, 3.1, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    });
+    // Gold star.
+    ctx.fillStyle = "#fbbf24";
+    const sy = -size * 1.56;
+    ctx.beginPath();
+    for (let i = 0; i < 10; i++) {
+      const r = i % 2 === 0 ? 8 : 3.4;
+      const a = -Math.PI / 2 + (i * Math.PI) / 5;
+      const px = Math.cos(a) * r;
+      const py = sy + Math.sin(a) * r;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
   }
 
   function drawPin(
@@ -580,17 +974,14 @@ export default function BowlingGame() {
     ctx.save();
     ctx.translate(x, baseY);
     if (!pin.standing) {
-      // Topple toward fall direction, squashing as it goes down.
       ctx.rotate(Math.sin(pin.fallAngle) * pin.fallAmount * 1.25);
       ctx.scale(1, 1 - pin.fallAmount * 0.45);
       ctx.globalAlpha = 1 - pin.fallAmount * 0.25;
     }
-    // Shadow.
     ctx.fillStyle = "rgba(0,0,0,0.25)";
     ctx.beginPath();
     ctx.ellipse(0, 1, pw * 0.55, pw * 0.18, 0, 0, Math.PI * 2);
     ctx.fill();
-    // Body silhouette.
     ctx.beginPath();
     ctx.moveTo(-pw * 0.5, 0);
     ctx.bezierCurveTo(-pw * 0.52, -ph * 0.35, -pw * 0.2, -ph * 0.52, -pw * 0.17, -ph * 0.68);
@@ -599,17 +990,18 @@ export default function BowlingGame() {
     ctx.bezierCurveTo(pw * 0.2, -ph * 0.52, pw * 0.52, -ph * 0.35, pw * 0.5, 0);
     ctx.closePath();
     const grad = ctx.createLinearGradient(-pw / 2, 0, pw / 2, 0);
-    grad.addColorStop(0, "#d1d5db");
+    grad.addColorStop(0, "#d8e2ea");
     grad.addColorStop(0.45, "#ffffff");
-    grad.addColorStop(1, "#c7ccd4");
+    grad.addColorStop(1, "#c3cfda");
     ctx.fillStyle = grad;
     ctx.fill();
-    // Red neck stripes.
+    // Christmas neck stripes: one red, one green.
     ctx.save();
     ctx.clip();
     ctx.fillStyle = "#dc2626";
-    ctx.fillRect(-pw / 2, -ph * 0.78, pw, ph * 0.055);
-    ctx.fillRect(-pw / 2, -ph * 0.7, pw, ph * 0.055);
+    ctx.fillRect(-pw / 2, -ph * 0.79, pw, ph * 0.06);
+    ctx.fillStyle = "#16a34a";
+    ctx.fillRect(-pw / 2, -ph * 0.705, pw, ph * 0.06);
     ctx.restore();
     ctx.restore();
   }
@@ -620,9 +1012,9 @@ export default function BowlingGame() {
     y: number,
     r: number,
     style: BallStyle,
-    rot: number
+    rot: number,
+    hookRot: number
   ) {
-    // Shadow.
     ctx.fillStyle = "rgba(0,0,0,0.35)";
     ctx.beginPath();
     ctx.ellipse(x, y + r * 0.82, r * 0.92, r * 0.3, 0, 0, Math.PI * 2);
@@ -637,8 +1029,8 @@ export default function BowlingGame() {
 
     ctx.save();
     ctx.translate(x, y);
-    ctx.rotate(rot * 0.6);
-    const light = style.color === "#e5e7eb" ? "#1f2937" : "#ffffff";
+    ctx.rotate(rot * 0.6 + hookRot);
+    const light = style.color === "#e5e7eb" ? "#14532d" : "#ffffff";
     if (style.pattern === "swirl") {
       ctx.strokeStyle = light;
       ctx.globalAlpha = 0.55;
@@ -659,7 +1051,6 @@ export default function BowlingGame() {
     } else if (style.pattern === "speckle") {
       ctx.fillStyle = light;
       ctx.globalAlpha = 0.75;
-      // Deterministic speckle so it doesn't shimmer between frames.
       let seed = 42;
       const rand = () => {
         seed = (seed * 1103515245 + 12345) % 2147483648;
@@ -678,6 +1069,53 @@ export default function BowlingGame() {
       ctx.globalAlpha = 0.85;
       ctx.fillRect(0, -r, r, r * 2);
       ctx.globalAlpha = 1;
+    } else if (style.pattern === "snowflake") {
+      ctx.strokeStyle = light;
+      ctx.globalAlpha = 0.92;
+      ctx.lineCap = "round";
+      const flakes: [number, number, number][] = [
+        [-0.42, -0.38, 0.3], [0.38, -0.46, 0.24], [0.02, 0.05, 0.38],
+        [-0.5, 0.42, 0.24], [0.52, 0.36, 0.3], [0.55, -0.05, 0.18],
+        [-0.62, -0.02, 0.18],
+      ];
+      for (const [fx, fy, fs] of flakes) {
+        const cxp = fx * r;
+        const cyp = fy * r;
+        const fr = fs * r;
+        ctx.lineWidth = Math.max(1.2, fr * 0.14);
+        for (let k = 0; k < 6; k++) {
+          const a = (k * Math.PI) / 3;
+          const ex = cxp + Math.cos(a) * fr;
+          const ey = cyp + Math.sin(a) * fr;
+          ctx.beginPath();
+          ctx.moveTo(cxp, cyp);
+          ctx.lineTo(ex, ey);
+          ctx.stroke();
+          // Branch ticks near the tip.
+          const bx = cxp + Math.cos(a) * fr * 0.62;
+          const by = cyp + Math.sin(a) * fr * 0.62;
+          for (const da of [-0.7, 0.7]) {
+            ctx.beginPath();
+            ctx.moveTo(bx, by);
+            ctx.lineTo(
+              bx + Math.cos(a + da) * fr * 0.34,
+              by + Math.sin(a + da) * fr * 0.34
+            );
+            ctx.stroke();
+          }
+        }
+      }
+      ctx.globalAlpha = 1;
+    } else if (style.pattern === "candy-cane") {
+      ctx.save();
+      ctx.rotate(0.65);
+      ctx.fillStyle = light;
+      ctx.globalAlpha = 0.88;
+      for (let i = -4; i <= 4; i++) {
+        ctx.fillRect(-r * 1.5, i * r * 0.46 - r * 0.11, r * 3, r * 0.22);
+      }
+      ctx.globalAlpha = 1;
+      ctx.restore();
     }
     // Finger holes.
     ctx.fillStyle = "rgba(0,0,0,0.75)";
@@ -692,7 +1130,6 @@ export default function BowlingGame() {
     }
     ctx.restore();
 
-    // Gloss.
     const gloss = ctx.createRadialGradient(
       x - r * 0.35, y - r * 0.4, r * 0.1,
       x, y, r * 1.15
@@ -705,7 +1142,8 @@ export default function BowlingGame() {
     ctx.restore();
   }
 
-  function drawSpinArrow(
+  // Spin meter: arc fills toward max as twirls accumulate (4 = full).
+  function drawSpinMeter(
     ctx: CanvasRenderingContext2D,
     x: number,
     y: number,
@@ -713,50 +1151,106 @@ export default function BowlingGame() {
     spin: number
   ) {
     const dir = Math.sign(spin);
-    const sweep = clamp(Math.abs(spin), 0, 1.6) * 1.9;
-    ctx.save();
-    ctx.strokeStyle = "#00EAD6";
-    ctx.fillStyle = "#00EAD6";
-    ctx.lineWidth = 4;
-    ctx.lineCap = "round";
+    const frac = Math.abs(spin);
+    const maxSweep = Math.PI * 1.5; // 270 degrees at max curve
     const start = -Math.PI / 2;
-    const end = start + dir * sweep;
+    ctx.save();
+    ctx.lineCap = "round";
+    // Track.
+    ctx.strokeStyle = "rgba(255,255,255,0.35)";
+    ctx.lineWidth = 5;
     ctx.beginPath();
-    ctx.arc(x, y, r, start, end, dir < 0);
+    ctx.arc(x, y, r, start, start + dir * maxSweep, dir < 0);
     ctx.stroke();
-    // Arrowhead.
+    // Fill: gold warming to red as it nears max.
+    ctx.strokeStyle = frac >= 0.99 ? "#ef4444" : "#fbbf24";
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.arc(x, y, r, start, start + dir * maxSweep * frac, dir < 0);
+    ctx.stroke();
+    // One tick per twirl.
+    ctx.strokeStyle = "rgba(255,255,255,0.9)";
+    ctx.lineWidth = 2.5;
+    for (let k = 1; k <= MAX_TWIRLS; k++) {
+      const a = start + dir * maxSweep * (k / MAX_TWIRLS);
+      ctx.beginPath();
+      ctx.moveTo(x + Math.cos(a) * (r - 6), y + Math.sin(a) * (r - 6));
+      ctx.lineTo(x + Math.cos(a) * (r + 6), y + Math.sin(a) * (r + 6));
+      ctx.stroke();
+    }
+    // Arrowhead at the fill tip.
+    const end = start + dir * maxSweep * frac;
     const ax = x + Math.cos(end) * r;
     const ay = y + Math.sin(end) * r;
     const tangent = end + dir * (Math.PI / 2);
+    ctx.fillStyle = frac >= 0.99 ? "#ef4444" : "#fbbf24";
     ctx.beginPath();
-    ctx.moveTo(ax + Math.cos(tangent) * 11, ay + Math.sin(tangent) * 11);
-    ctx.lineTo(ax + Math.cos(tangent + 2.5) * 9, ay + Math.sin(tangent + 2.5) * 9);
-    ctx.lineTo(ax + Math.cos(tangent - 2.5) * 9, ay + Math.sin(tangent - 2.5) * 9);
+    ctx.moveTo(ax + Math.cos(tangent) * 12, ay + Math.sin(tangent) * 12);
+    ctx.lineTo(ax + Math.cos(tangent + 2.5) * 10, ay + Math.sin(tangent + 2.5) * 10);
+    ctx.lineTo(ax + Math.cos(tangent - 2.5) * 10, ay + Math.sin(tangent - 2.5) * 10);
     ctx.closePath();
     ctx.fill();
+    if (frac >= 0.99) {
+      ctx.fillStyle = "#ef4444";
+      ctx.font = "900 15px system-ui, sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("MAX CURVE", x, y - r - 16);
+    }
     ctx.restore();
   }
 
   // ---- Screens ----------------------------------------------------------------
 
+  const setupSnow = useMemo(
+    () =>
+      Array.from({ length: 55 }, (_, i) => ({
+        left: `${(i * 37.7) % 100}%`,
+        size: 2 + ((i * 13) % 4),
+        duration: `${7 + ((i * 29) % 8)}s`,
+        delay: `${-((i * 17) % 10)}s`,
+        opacity: 0.35 + ((i * 11) % 50) / 100,
+      })),
+    []
+  );
+
   if (screen === "setup") {
     return (
-      <main className="min-h-dvh bg-neutral-950 text-white flex flex-col items-center px-5 py-8 overflow-y-auto">
-        <h1 className="text-4xl font-extrabold tracking-tight">Bowling</h1>
-        <p className="mt-2 text-neutral-400 text-center max-w-sm">
-          Swipe up to throw. Twirl your finger first, Pokémon Go style, and
-          the ball curves with the spin.
+      <main className="relative min-h-dvh text-white flex flex-col items-center px-5 py-8 overflow-y-auto bg-gradient-to-b from-[#04150d] via-[#07271a] to-[#2b0a0a]">
+        {setupSnow.map((f, i) => (
+          <span
+            key={i}
+            className="snowfall-dot"
+            style={{
+              left: f.left,
+              width: f.size,
+              height: f.size,
+              opacity: f.opacity,
+              animationDuration: f.duration,
+              animationDelay: f.delay,
+            }}
+          />
+        ))}
+        <GarlandLights />
+        <h1 className="mt-4 text-4xl font-extrabold tracking-tight text-center">
+          <span className="text-red-500">Christmas</span>{" "}
+          <span className="text-amber-300">Bowling</span>
+        </h1>
+        <p className="mt-3 text-emerald-100/85 text-center max-w-sm leading-relaxed">
+          Tap the ball to switch between <b>position</b> and <b>angle</b>,
+          drag ◀ ▶ to adjust. Twirl your finger to curve it — 4 quick twirls
+          is max curve — then swipe up to throw.
         </p>
 
-        <div className="mt-7 flex rounded-full bg-neutral-800 p-1">
+        <div className="mt-7 flex rounded-full bg-black/45 border border-amber-500/40 p-1">
           {([1, 2] as const).map((n) => (
             <button
               key={n}
               onClick={() => setPlayerCount(n)}
               className={`px-6 py-2.5 rounded-full font-semibold transition-colors ${
                 playerCount === n
-                  ? "bg-accent text-neutral-950"
-                  : "text-neutral-300"
+                  ? "bg-red-700 text-white"
+                  : "text-emerald-100/80"
               }`}
             >
               {n} Player{n === 2 ? "s" : ""}
@@ -770,11 +1264,13 @@ export default function BowlingGame() {
             .map((p) => (
               <section
                 key={p}
-                className="rounded-2xl bg-neutral-900 border border-neutral-800 p-4"
+                className="rounded-2xl bg-emerald-950/75 border border-amber-500/30 p-4 shadow-[0_0_24px_rgba(0,0,0,0.45)]"
               >
                 <div className="flex items-center gap-4">
                   <BallPreview style={balls[p]} size={64} />
-                  <h2 className="text-lg font-bold">Player {p + 1}&apos;s ball</h2>
+                  <h2 className="text-lg font-bold text-amber-100">
+                    Player {p + 1}&apos;s ball
+                  </h2>
                 </div>
                 <div className="mt-4 flex flex-wrap gap-2.5">
                   {COLORS.map((c) => (
@@ -790,8 +1286,8 @@ export default function BowlingGame() {
                       }
                       className={`w-10 h-10 rounded-full border-2 ${
                         balls[p].color === c.value
-                          ? "border-accent scale-110"
-                          : "border-neutral-700"
+                          ? "border-amber-300 scale-110"
+                          : "border-white/25"
                       }`}
                       style={{ backgroundColor: c.value }}
                     />
@@ -810,8 +1306,8 @@ export default function BowlingGame() {
                       }
                       className={`px-3.5 py-1.5 rounded-full text-sm font-medium ${
                         balls[p].pattern === pat.value
-                          ? "bg-accent text-neutral-950"
-                          : "bg-neutral-800 text-neutral-300"
+                          ? "bg-amber-400 text-emerald-950"
+                          : "bg-black/40 text-emerald-100/85"
                       }`}
                     >
                       {pat.name}
@@ -824,10 +1320,11 @@ export default function BowlingGame() {
 
         <button
           onClick={startGame}
-          className="mt-8 px-12 py-4 rounded-full bg-active text-white text-xl font-extrabold active:scale-95 transition-transform"
+          className="mt-8 px-12 py-4 rounded-full bg-red-700 ring-2 ring-amber-400/70 text-white text-xl font-extrabold active:scale-95 transition-transform shadow-[0_6px_24px_rgba(220,38,38,0.45)]"
         >
-          Start Bowling
+          ❄ Start Bowling ❄
         </button>
+        <p className="mt-5 text-emerald-100/60 text-sm">Merry Christmas!</p>
       </main>
     );
   }
@@ -845,7 +1342,7 @@ export default function BowlingGame() {
       : `Final score: ${totals[0]}`;
 
   return (
-    <main className="h-dvh bg-neutral-950 text-white flex flex-col overflow-hidden select-none">
+    <main className="h-dvh bg-[#04150d] text-white flex flex-col overflow-hidden select-none">
       <Scoreboard
         rolls={ui.rolls}
         current={ui.current}
@@ -865,37 +1362,45 @@ export default function BowlingGame() {
           }}
         />
         {ui.message && !ui.over && (
-          <div className="absolute inset-x-0 top-[30%] text-center pointer-events-none">
-            <span className="text-3xl font-extrabold drop-shadow-[0_2px_8px_rgba(0,0,0,0.9)]">
+          <div className="absolute inset-x-0 top-[30%] text-center pointer-events-none px-4">
+            <span className="text-3xl font-extrabold text-amber-300 drop-shadow-[0_2px_10px_rgba(0,0,0,0.95)]">
               {ui.message}
             </span>
           </div>
         )}
         {!ui.message && !ui.over && (
-          <div className="absolute inset-x-0 bottom-3 text-center pointer-events-none">
-            <span className="text-sm text-white/85 drop-shadow-[0_1px_4px_rgba(0,0,0,0.9)]">
-              {playerCount === 2 ? `Player ${ui.current + 1} — ` : ""}
-              swipe up to throw, twirl first to curve it
+          <div className="absolute inset-x-0 bottom-3 flex justify-center pointer-events-none px-3">
+            <span className="rounded-full bg-black/60 backdrop-blur px-4 py-2 text-[13px] text-center text-emerald-50 shadow-lg">
+              {playerCount === 2 ? `Player ${ui.current + 1} · ` : ""}
+              <b className="text-amber-300">
+                {ui.mode === "position" ? "POSITION" : "ANGLE"}
+              </b>{" "}
+              {ui.mode === "position"
+                ? "drag ◀ ▶ to move · tap ball for angle"
+                : "drag ◀ ▶ to aim · tap ball for position"}
+              {" · twirl + swipe up to throw"}
             </span>
           </div>
         )}
         {ui.over && (
-          <div className="absolute inset-0 bg-black/70 flex flex-col items-center justify-center gap-4 px-6 text-center">
-            <h2 className="text-4xl font-extrabold">{winner}</h2>
-            <p className="text-lg text-neutral-200">
+          <div className="absolute inset-0 bg-emerald-950/85 flex flex-col items-center justify-center gap-4 px-6 text-center">
+            <GarlandLights />
+            <h2 className="text-4xl font-extrabold text-amber-300">{winner}</h2>
+            <p className="text-lg text-emerald-50">
               {playerCount === 2
                 ? `Player 1: ${totals[0]} · Player 2: ${totals[1]}`
                 : "Ten frames done."}
             </p>
+            <p className="text-emerald-100/70">❄ Merry Christmas! ❄</p>
             <button
               onClick={startGame}
-              className="mt-2 px-10 py-3.5 rounded-full bg-active text-white text-lg font-extrabold active:scale-95 transition-transform"
+              className="mt-2 px-10 py-3.5 rounded-full bg-red-700 ring-2 ring-amber-400/70 text-white text-lg font-extrabold active:scale-95 transition-transform"
             >
               Play Again
             </button>
             <button
               onClick={() => setScreen("setup")}
-              className="px-8 py-2.5 rounded-full bg-neutral-800 text-neutral-200 font-semibold active:scale-95 transition-transform"
+              className="px-8 py-2.5 rounded-full bg-emerald-900 text-emerald-50 font-semibold active:scale-95 transition-transform"
             >
               Change Setup
             </button>
@@ -906,8 +1411,42 @@ export default function BowlingGame() {
   );
 }
 
+function GarlandLights() {
+  const bulbs = Array.from({ length: 18 }, (_, i) => i);
+  return (
+    <div className="relative w-full max-w-md h-8 pointer-events-none" aria-hidden>
+      <svg className="absolute inset-0 w-full h-full" viewBox="0 0 360 32" preserveAspectRatio="none">
+        <path
+          d="M0 2 Q 60 30 120 6 Q 180 32 240 6 Q 300 30 360 2"
+          fill="none"
+          stroke="#166534"
+          strokeWidth="3"
+        />
+      </svg>
+      {bulbs.map((i) => {
+        const u = i / (bulbs.length - 1);
+        const sag = Math.sin(u * Math.PI * 3) * 9 + 9;
+        const color = LIGHT_COLORS[i % LIGHT_COLORS.length];
+        return (
+          <span
+            key={i}
+            className="absolute w-2.5 h-2.5 rounded-full"
+            style={{
+              left: `${u * 100}%`,
+              top: sag,
+              backgroundColor: color,
+              boxShadow: `0 0 10px 3px ${color}`,
+              transform: "translateX(-50%)",
+            }}
+          />
+        );
+      })}
+    </div>
+  );
+}
+
 function BallPreview({ style, size }: { style: BallStyle; size: number }) {
-  const light = style.color === "#e5e7eb" ? "#1f2937" : "#ffffff";
+  const light = style.color === "#e5e7eb" ? "#14532d" : "#ffffff";
   const id = `${style.color}-${style.pattern}`.replace(/[^a-z0-9]/gi, "");
   return (
     <svg width={size} height={size} viewBox="0 0 100 100" aria-hidden>
@@ -949,6 +1488,22 @@ function BallPreview({ style, size }: { style: BallStyle; size: number }) {
         {style.pattern === "two-tone" && (
           <rect x="50" width="50" height="100" fill={light} opacity="0.85" />
         )}
+        {style.pattern === "snowflake" && (
+          <g fill={light} opacity="0.95" fontSize="30" textAnchor="middle">
+            <text x="32" y="40">❄</text>
+            <text x="68" y="34">❄</text>
+            <text x="50" y="72">❄</text>
+            <text x="24" y="78" fontSize="20">❄</text>
+            <text x="78" y="76" fontSize="20">❄</text>
+          </g>
+        )}
+        {style.pattern === "candy-cane" && (
+          <g fill={light} opacity="0.88" transform="rotate(35 50 50)">
+            {[-30, -8, 14, 36, 58, 80, 102].map((y) => (
+              <rect key={y} x="-40" y={y} width="180" height="11" />
+            ))}
+          </g>
+        )}
         <g fill="rgba(0,0,0,0.75)">
           <circle cx="41" cy="35" r="6" />
           <circle cx="58" cy="33" r="6" />
@@ -972,7 +1527,7 @@ function Scoreboard({
   balls: [BallStyle, BallStyle];
 }) {
   return (
-    <div className="bg-neutral-900 border-b border-neutral-800 px-2 py-2">
+    <div className="bg-[#052e1b] border-b-2 border-amber-600/60 px-2 py-2">
       {[0, 1]
         .filter((p) => p < playerCount)
         .map((p) => {
@@ -987,10 +1542,12 @@ function Scoreboard({
             >
               <div className="flex flex-col items-center justify-center w-9 shrink-0">
                 <span
-                  className="w-4 h-4 rounded-full border border-white/40"
+                  className="w-4 h-4 rounded-full border border-amber-200/60"
                   style={{ backgroundColor: balls[p].color }}
                 />
-                <span className="text-[10px] font-bold mt-0.5">P{p + 1}</span>
+                <span className="text-[10px] font-bold mt-0.5 text-amber-100">
+                  P{p + 1}
+                </span>
               </div>
               <div className="flex flex-1 gap-[3px]">
                 {Array.from({ length: 10 }, (_, f) => {
@@ -1003,18 +1560,18 @@ function Scoreboard({
                         f === 9 ? "flex-[1.45]" : ""
                       } ${
                         isActive
-                          ? "border-accent bg-neutral-800"
-                          : "border-neutral-700/70 bg-neutral-800/50"
+                          ? "border-red-500 bg-red-950/70"
+                          : "border-emerald-800 bg-white/5"
                       }`}
                     >
-                      <div className="flex justify-center gap-[2px] text-[10px] leading-3 font-semibold text-neutral-300 min-h-3">
+                      <div className="flex justify-center gap-[2px] text-[10px] leading-3 font-semibold text-emerald-100/85 min-h-3">
                         {marks.map((m, i) => (
                           <span key={i} className="w-3">
-                            {m || " "}
+                            {m || " "}
                           </span>
                         ))}
                       </div>
-                      <div className="text-[13px] leading-4 font-extrabold min-h-4">
+                      <div className="text-[13px] leading-4 font-extrabold min-h-4 text-amber-100">
                         {cum[f] ?? ""}
                       </div>
                     </div>

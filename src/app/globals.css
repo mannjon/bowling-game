@@ -6,7 +6,7 @@ html,
 body {
   height: 100%;
   margin: 0;
-  background: #0a0a0a;
+  background: #04150d;
   overscroll-behavior: none;
 }
 
@@ -19,4 +19,28 @@ body {
     Roboto,
     sans-serif;
   -webkit-tap-highlight-color: transparent;
+}
+
+/* Falling snow on the setup screen. */
+.snowfall-dot {
+  position: absolute;
+  top: -12px;
+  border-radius: 9999px;
+  background: #ffffff;
+  pointer-events: none;
+  animation-name: snowfall;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+}
+
+@keyframes snowfall {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(14px, 55dvh, 0);
+  }
+  100% {
+    transform: translate3d(-8px, 112dvh, 0);
+  }
 }

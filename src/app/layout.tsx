@@ -2,9 +2,9 @@ import type { Metadata, Viewport } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Bowling",
+  title: "Christmas Bowling",
   description:
-    "Swipe to throw, twirl to curve it. 1 or 2 player bowling with a ball you customize.",
+    "Wii Sports style Christmas bowling: tap the ball for position and angle, twirl to curve it, swipe to throw. 1 or 2 players, customizable ball.",
 };
 
 export const viewport: Viewport = {
